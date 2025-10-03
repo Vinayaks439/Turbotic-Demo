@@ -1,0 +1,247 @@
+```sentinel
+# ACME Corporation: AI Security Governance Framework
+# Sentinel Policy Bundle v2.0
+#
+# This set of policies translates the ACME AI Security Governance Framework
+# into machine-enforceable code using HashiCorp Sentinel.
+
+import "tfplan/v2" as tfplan
+import "strings"
+import "json"
+
+# Helper function to find all resources of a given type
+find_resources = func(type) {
+	resources = {}
+	for tfplan.resource_changes as address, rc {
+		if rc.type is type and rc.mode is "managed" {
+			if rc.change.actions not contains "delete" {
+				resources[address] = rc
+			}
+		}
+	}
+	return resources
+}
+
+# Helper function to check for a specific tag on a resource
+has_tag = func(resource, key, allowed_values) {
+    if resource.change.after.tags is null {
+        print(resource.address, "is missing tags")
+        return false
+    }
+    if resource.change.after.tags[key] is null {
+        print(resource.address, "is missing required tag:", key)
+        return false
+    }
+    if length(allowed_values) > 0 {
+        if resource.change.after.tags[key] not in allowed_values {
+            print(resource.address, "has tag", key, "with invalid value:", resource.change.after.tags[key])
+            return false
+        }
+    }
+    return true
+}
+
+
+################################################################################
+# Pillar 2: Data and Model Integrity
+# Chapter 6: Data Protection & Governance
+################################################################################
+
+# Policy: enforce_data_classification_tags
+# Description: All data storage resources must be tagged with a 'data-classification' tag.
+# Reference: 3. Data Protection & Governance
+policy "enforce_data_classification_tags" {
+    enforcement_level = "hard-mandatory"
+    all aws_s3_buckets, azurerm_storage_containers, google_storage_buckets {
+        has_tag(this, "data-classification", ["Public", "Internal", "Confidential", "Restricted"])
+    }
+}
+
+# Policy: enforce_encryption_at_rest
+# Description: All key data storage resources must have server-side encryption enabled.
+# Reference: 3. Data Encryption, CTL-MOD-02
+policy "enforce_encryption_at_rest" {
+    enforcement_level = "hard-mandatory"
+
+    # AWS S3 Buckets
+    all tfplan.find_resources("aws_s3_bucket") as _, bucket {
+        bucket.change.after.server_side_encryption_configuration is not null
+    }
+
+    # AWS EBS Volumes
+    all tfplan.find_resources("aws_ebs_volume") as _, volume {
+        volume.change.after.encrypted is true
+    }
+
+    # Azure Storage Accounts
+    all tfplan.find_resources("azurerm_storage_account") as _, storage {
+        storage.change.after.enable_https_traffic_only is true
+    }
+
+    # GCP Storage Buckets
+    all tfplan.find_resources("google_storage_bucket") as _, bucket {
+        (bucket.change.after.encryption is not null and
+         bucket.change.after.encryption[0].default_kms_key_name is not null) or
+        (bucket.change.after.uniform_bucket_level_access is true)
+    }
+}
+
+# Policy: enforce_tls_1_2_or_higher_in_transit
+# Description: All public-facing endpoints must enforce TLS 1.2 or higher.
+# Reference: 3. Data Encryption
+policy "enforce_tls_1_2_or_higher_in_transit" {
+    enforcement_level = "hard-mandatory"
+
+    # AWS Load Balancer Listeners
+    all tfplan.find_resources("aws_lb_listener") as _, listener {
+        listener.change.after.protocol is "HTTPS" implies
+            (listener.change.after.ssl_policy is not null and
+             listener.change.after.ssl_policy is not "ELBSecurityPolicy-2016-08" and
+             not strings.has_prefix(listener.change.after.ssl_policy, "ELBSecurityPolicy-TLS-1-0") and
+             not strings.has_prefix(listener.change.after.ssl_policy, "ELBSecurityPolicy-TLS-1-1"))
+    }
+
+    # Azure Application Gateway
+    all tfplan.find_resources("azurerm_application_gateway") as _, app_gw {
+        all app_gw.change.after.ssl_policy as _, policy {
+            policy.policy_type is "Predefined" implies policy.min_protocol_version is "TLSv1_2"
+        } else true
+    }
+}
+
+
+################################################################################
+# Pillar: Identity and Access Management (IAM)
+# Chapter 4: IAM Controls
+################################################################################
+
+# Policy: restrict_iam_wildcard_actions
+# Description: IAM policies should not grant wildcard ('*') permissions for actions.
+# Reference: 4. Principle of Least Privilege
+policy "restrict_iam_wildcard_actions" {
+    enforcement_level = "soft-mandatory"
+
+    # AWS IAM Policies
+    aws_iam_policies = find_resources("aws_iam_policy")
+    aws_iam_role_policies = find_resources("aws_iam_role_policy")
+    all aws_iam_policies, aws_iam_role_policies as _, r {
+        policy_json = json.unmarshal(r.change.after.policy)
+        all policy_json.Statement as _, statement {
+            statement.Effect is "Allow" implies all statement.Action as _, action {
+                not strings.contains(action, "*")
+            }
+        }
+    }
+
+    # Azure Role Definitions
+    all tfplan.find_resources("azurerm_role_definition") as _, role {
+        all role.change.after.permissions as _, perm {
+            all perm.actions as _, action {
+                not strings.has_suffix(action, "*")
+            }
+        }
+    }
+}
+
+# Policy: enforce_mfa_for_iam_users
+# Description: Disallow the creation of IAM user console passwords to enforce federated access or programmatic-only users, which supports mandatory MFA policies.
+# Reference: 4. Authentication and Authorization
+policy "enforce_mfa_for_iam_users" {
+    enforcement_level = "hard-mandatory"
+    all tfplan.find_resources("aws_iam_user_login_profile") as address, _ {
+        print(address, "is creating a console password for an IAM user, which is disallowed.")
+        false
+    }
+}
+
+
+################################################################################
+# Pillar 3: Secure AI Deployment and Operations
+# Chapter 5: Network Security & Chapter 7: Hardening Deployment Infrastructure
+################################################################################
+
+# Policy: enforce_environment_tag_on_vpc
+# Description: All VPCs and VNETs must be tagged with an 'environment' tag.
+# Reference: CTL-INF-02
+policy "enforce_environment_tag_on_vpc" {
+    enforcement_level = "hard-mandatory"
+    all find_resources("aws_vpc"), find_resources("azurerm_virtual_network"), find_resources("google_compute_network") {
+        has_tag(this, "environment", ["dev", "test", "prod", "development", "staging", "production"])
+    }
+}
+
+# Policy: restrict_inbound_management_ports_from_internet
+# Description: Disallow unrestricted inbound access (0.0.0.0/0) to SSH (22) and RDP (3389).
+# Reference: 5. Firewall and Traffic Filtering
+policy "restrict_inbound_management_ports_from_internet" {
+    enforcement_level = "hard-mandatory"
+    unrestricted_cidrs = ["0.0.0.0/0", "::/0"]
+
+    # AWS Security Group Rules
+    all tfplan.find_resources("aws_security_group_rule") as _, rule {
+        rule.change.after.type is "ingress" and
+        (rule.change.after.from_port is 22 or rule.change.after.from_port is 3389) implies
+        (rule.change.after.cidr_blocks is null or all rule.change.after.cidr_blocks as _, cidr {
+            cidr not in unrestricted_cidrs
+        }) and
+        (rule.change.after.ipv6_cidr_blocks is null or all rule.change.after.ipv6_cidr_blocks as _, cidr {
+            cidr not in unrestricted_cidrs
+        })
+    }
+
+    # Azure Network Security Rules
+    all tfplan.find_resources("azurerm_network_security_rule") as _, rule {
+        rule.change.after.direction is "Inbound" and
+        rule.change.after.access is "Allow" and
+        (rule.change.after.destination_port_range is "22" or rule.change.after.destination_port_range is "3389" or
+         rule.change.after.destination_port_ranges contains "22" or rule.change.after.destination_port_ranges contains "3389") implies
+        (rule.change.after.source_address_prefix is not "*" and rule.change.after.source_address_prefix is not "Internet")
+    }
+}
+
+# Policy: disallow_public_ips_on_prod_vms
+# Description: Virtual Machines tagged as 'prod' must not have public IP addresses.
+# Reference: 5. Network Segmentation and Isolation
+policy "disallow_public_ips_on_prod_vms" {
+    enforcement_level = "hard-mandatory"
+
+    # AWS EC2 Instances
+    all tfplan.find_resources("aws_instance") as _, instance {
+        (instance.change.after.tags is not null and instance.change.after.tags.environment is "prod") implies
+            instance.change.after.associate_public_ip_address is false
+    }
+
+    # Azure Network Interfaces
+    all tfplan.find_resources("azurerm_network_interface") as _, nic {
+        is_prod = (nic.change.after.tags is not null and nic.change.after.tags.environment is "prod")
+        has_public_ip = (nic.change.after.ip_configuration is not null and
+                         all nic.change.after.ip_configuration as _, ip_config {
+                             ip_config.public_ip_address_id is not null
+                         })
+        not (is_prod and has_public_ip)
+    }
+}
+
+# Policy: enforce_api_gateway_rate_limiting
+# Description: All AI-powered APIs must have rate limiting and usage plans configured.
+# Reference: CTL-INF-03
+policy "enforce_api_gateway_rate_limiting" {
+    enforcement_level = "hard-mandatory"
+    usage_plans = find_resources("aws_api_gateway_usage_plan")
+
+    # For every API Gateway, ensure a usage plan is associated with at least one of its stages.
+    all tfplan.find_resources("aws_api_gateway_stage") as _, stage {
+        api_id = stage.change.after.rest_api_id
+        stage_name = stage.change.after.stage_name
+
+        any usage_plans as _, plan {
+            all plan.change.after.api_stages as _, api_stage {
+                api_stage.api_id is api_id and api_stage.stage is stage_name
+            }
+        } else {
+            print("API Gateway stage", stage.address, "is not associated with any usage plan for rate limiting.")
+            false
+        }
+    }
+}
+```
