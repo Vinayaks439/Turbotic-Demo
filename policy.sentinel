@@ -1,0 +1,346 @@
+```sentinel
+# Sentinel policies derived from ACME Corporation: AI Security Governance Framework
+# Version: 2.0
+
+import "tfplan/v2" as tfplan
+import "json"
+
+# Helper function to find all planned resources of a given type.
+find_resources = func(type) {
+	resources = {}
+	for tfplan.resource_changes as address, rc {
+		if rc.type is type and rc.change.actions not contains "delete" {
+			resources[address] = rc
+		}
+	}
+	return resources
+}
+
+################################################################################
+# Pillar 2: Data and Model Integrity & Section 3: Data Protection
+################################################################################
+
+# Control: All datasets must be classified based on sensitivity.
+policy "require-data-classification-tag" {
+	metadata = {
+		"description": "Ensures all data storage resources (e.g., S3 buckets) have a 'data-classification' tag.",
+		"enforcement": "hard-mandatory",
+	}
+	source    = "terraform-plan"
+	providers = ["aws"]
+
+	s3_buckets = find_resources("aws_s3_bucket")
+
+	main = rule {
+		all s3_buckets as _, bucket {
+			bucket.change.after.tags["data-classification"] in ["Public", "Internal", "Confidential", "Restricted"]
+		}
+	}
+}
+
+# Control: CTL-MOD-02: All stored data must be encrypted at rest.
+policy "enforce-s3-encryption" {
+	metadata = {
+		"description": "Ensures all S3 buckets used for AI data and models are encrypted at rest using AES256 or KMS.",
+		"enforcement": "hard-mandatory",
+	}
+	source    = "terraform-plan"
+	providers = ["aws"]
+
+	s3_buckets = find_resources("aws_s3_bucket")
+
+	main = rule {
+		all s3_buckets as _, bucket {
+			(bucket.change.after.server_side_encryption_configuration else false) and
+				(bucket.change.after.server_side_encryption_configuration.rule.apply_server_side_encryption_by_default.sse_algorithm is not null)
+		}
+	}
+}
+
+# Control: CTL-MOD-02: All stored data must be encrypted at rest.
+policy "enforce-ebs-encryption" {
+	metadata = {
+		"description": "Ensures all EBS volumes are encrypted at rest, including on EC2 instances.",
+		"enforcement": "hard-mandatory",
+	}
+	source    = "terraform-plan"
+	providers = ["aws"]
+
+	ebs_volumes   = find_resources("aws_ebs_volume")
+	ec2_instances = find_resources("aws_instance")
+
+	check_standalone_volumes = rule {
+		all ebs_volumes as _, vol {
+			vol.change.after.encrypted is true
+		}
+	}
+
+	check_instance_volumes = rule {
+		all ec2_instances as _, inst {
+			(inst.change.after.root_block_device.encrypted is true) and
+				all inst.change.after.ebs_block_device as _, dev {
+					dev.encrypted is true
+				}
+		}
+	}
+
+	main = rule { check_standalone_volumes and check_instance_volumes }
+}
+
+# Control: All data transmitted must be encrypted using TLS 1.2 or higher.
+policy "enforce-tls-1_2-on-load-balancers" {
+	metadata = {
+		"description": "Ensures all ALB/NLB listeners use a secure SSL policy (TLS 1.2 or higher).",
+		"enforcement": "hard-mandatory",
+	}
+	source    = "terraform-plan"
+	providers = ["aws"]
+
+	# Policies that support TLS 1.2 as a minimum
+	allowed_policies = [
+		"ELBSecurityPolicy-TLS13-1-2-2021-06",
+		"ELBSecurityPolicy-TLS13-1-2-Res-2021-06",
+		"ELBSecurityPolicy-TLS13-1-2-Ext1-2021-06",
+		"ELBSecurityPolicy-TLS13-1-2-Ext2-2021-06",
+		"ELBSecurityPolicy-FS-1-2-Res-2020-10",
+		"ELBSecurityPolicy-FS-1-2-2019-08",
+		"ELBSecurityPolicy-TLS-1-2-Ext-2018-06",
+		"ELBSecurityPolicy-TLS-1-2-2017-01",
+		"ELBSecurityPolicy-2016-08",
+	]
+
+	listeners = find_resources("aws_lb_listener")
+
+	main = rule {
+		all listeners as _, listener {
+			(listener.change.after.protocol is "HTTPS" or listener.change.after.protocol is "TLS") implies
+				(listener.change.after.ssl_policy in allowed_policies)
+		}
+	}
+}
+
+
+################################################################################
+# Pillar: Identity and Access Management (IAM)
+################################################################################
+
+# Control: Multi-Factor Authentication (MFA) is mandatory for all user accounts.
+policy "enforce-mfa-via-iam-policy" {
+	metadata = {
+		"description": "Verifies that at least one IAM policy enforces the use of MFA for sensitive actions.",
+		"enforcement": "hard-mandatory",
+	}
+	source    = "terraform-plan"
+	providers = ["aws"]
+
+	iam_policies = find_resources("aws_iam_policy")
+
+	# This is a proxy check. It looks for a policy document that explicitly requires MFA.
+	main = rule {
+		any iam_policies as _, p {
+			json.unmarshal(p.change.after.policy).Statement[0].Condition.Bool["aws:MultiFactorAuthPresent"] is "true"
+		}
+	}
+}
+
+# Control: CTL-MOD-01 & CTL-AGN-01: Principle of Least Privilege.
+policy "deny-iam-wildcard-actions" {
+	metadata = {
+		"description": "Prevents IAM policies from granting overly permissive '*' actions on '*' resources.",
+		"enforcement": "soft-mandatory",
+	}
+	source    = "terraform-plan"
+	providers = ["aws"]
+
+	iam_policies      = find_resources("aws_iam_policy")
+	iam_role_policies = find_resources("aws_iam_role_policy")
+
+	check_policy = func(policy_doc) {
+		statements = json.unmarshal(policy_doc).Statement
+		for statements as s {
+			if s.Effect is "Allow" {
+				actions = s.Action if type_of(s.Action) is "list" else [s.Action]
+				resources = s.Resource if type_of(s.Resource) is "list" else [s.Resource]
+				for actions as action {
+					for resources as resource {
+						if (action is "*" or action is "*:*") and resource is "*" {
+							return false // Wildcard action on wildcard resource found
+						}
+					}
+				}
+			}
+		}
+		return true
+	}
+
+	main = rule {
+		(all iam_policies as _, p {
+			check_policy(p.change.after.policy)
+		}) and
+			(all iam_role_policies as _, rp {
+				check_policy(rp.change.after.policy)
+			})
+	}
+}
+
+
+################################################################################
+# Pillar 3: Secure AI Deployment and Operations & Section 5: Network Security
+################################################################################
+
+# Control: Restrict network access based on default-deny.
+policy "deny-unrestricted-ingress" {
+	metadata = {
+		"description": "Denies security group ingress rules that allow unrestricted access from the internet (0.0.0.0/0) on sensitive ports like SSH (22) and RDP (3389).",
+		"enforcement": "hard-mandatory",
+	}
+	source    = "terraform-plan"
+	providers = ["aws"]
+
+	restricted_ports  = [22, 3389]
+	security_groups   = find_resources("aws_security_group")
+	unrestricted_cidr = "0.0.0.0/0"
+
+	main = rule {
+		all security_groups as _, sg {
+			all sg.change.after.ingress as _, ingress_rule {
+				not (
+					(unrestricted_cidr in (ingress_rule.cidr_blocks else [])) and
+						(ingress_rule.from_port in restricted_ports or ingress_rule.to_port in restricted_ports)
+				)
+			}
+		}
+	}
+}
+
+# Control: CTL-INF-01: Input Validation and Filtering (via WAF).
+policy "require-waf-on-public-endpoints" {
+	metadata = {
+		"description": "Ensures that public-facing API Gateways and ALBs are associated with a Web Application Firewall (WAF).",
+		"enforcement": "soft-mandatory",
+	}
+	source    = "terraform-plan"
+	providers = ["aws"]
+
+	api_stages = find_resources("aws_api_gateway_stage")
+	albs       = find_resources("aws_lb")
+
+	main = rule {
+		(all api_stages as _, stage {
+			(stage.change.after.stage_name is "prod" or stage.change.after.stage_name is "production") implies
+				(stage.change.after.web_acl_arn is not null and stage.change.after.web_acl_arn is not "")
+		}) and
+			(all albs as _, alb {
+				alb.change.after.internal is false implies
+					(tfplan.resource_changes["aws_wafv2_web_acl_association"][alb.address] is not null)
+			})
+	}
+}
+
+# Control: CTL-INF-03: Rate Limiting and Cost Control.
+policy "enforce-rate-limiting-on-api-gateway" {
+	metadata = {
+		"description": "Ensures API Gateway usage plans have rate limiting (throttling) configured to prevent Denial of Wallet attacks.",
+		"enforcement": "hard-mandatory",
+	}
+	source    = "terraform-plan"
+	providers = ["aws"]
+
+	usage_plans = find_resources("aws_api_gateway_usage_plan")
+
+	main = rule {
+		all usage_plans as _, plan {
+			(plan.change.after.throttle_settings.burst_limit else 0) > 0 and
+				(plan.change.after.throttle_settings.rate_limit else 0) > 0
+		}
+	}
+}
+
+
+################################################################################
+# Pillar 1: Secure AI Lifecycle Management
+################################################################################
+
+# Control: CTL-SDLC-01: AI Risk Classification.
+policy "require-risk-classification-on-ai-resources" {
+	metadata = {
+		"description": "Ensures that key AI/ML resources, such as SageMaker models, have a 'risk-classification' tag.",
+		"enforcement": "hard-mandatory",
+	}
+	source    = "terraform-plan"
+	providers = ["aws"]
+
+	sagemaker_models    = find_resources("aws_sagemaker_model")
+	sagemaker_endpoints = find_resources("aws_sagemaker_endpoint")
+	allowed_values      = ["Critical", "High", "Medium", "Low"]
+
+	main = rule {
+		(all sagemaker_models as _, model {
+			model.change.after.tags["risk-classification"] in allowed_values
+		}) and
+			(all sagemaker_endpoints as _, endpoint {
+				endpoint.change.after.tags["risk-classification"] in allowed_values
+			})
+	}
+}
+
+# Control: CTL-SDLC-01: Threat Modeling.
+policy "recommend-threat-model-review-for-high-risk-systems" {
+	metadata = {
+		"description": "Advises that AI/ML resources with 'High' or 'Critical' risk classification should have a 'threat-model-review-date' tag.",
+		"enforcement": "advisory",
+	}
+	source    = "terraform-plan"
+	providers = ["aws"]
+
+	sagemaker_models = find_resources("aws_sagemaker_model")
+
+	main = rule {
+		all sagemaker_models as _, model {
+			(model.change.after.tags["risk-classification"] in ["High", "Critical"]) implies
+				(model.change.after.tags["threat-model-review-date"] is not null)
+		}
+	}
+}
+
+
+################################################################################
+# Pillar 4: Agency, Trust, and Monitoring
+################################################################################
+
+# Control: CTL-MON-01 & 02: Continuous Monitoring and Logging.
+policy "ensure-cloudtrail-is-enabled-for-all-regions" {
+	metadata = {
+		"description": "Ensures a multi-region CloudTrail is enabled to log all API activity for auditing and monitoring.",
+		"enforcement": "hard-mandatory",
+	}
+	source    = "terraform-plan"
+	providers = ["aws"]
+
+	trails = find_resources("aws_cloudtrail")
+
+	main = rule {
+		any trails as _, trail {
+			trail.change.after.is_multi_region_trail is true and trail.change.after.enable_logging is true
+		}
+	}
+}
+
+# Control: CTL-MON-01: Comprehensive Logging for AI Systems.
+policy "enforce-sagemaker-endpoint-logging" {
+	metadata = {
+		"description": "Ensures that SageMaker endpoint configurations have data capture enabled to log inference requests and responses.",
+		"enforcement": "soft-mandatory",
+	}
+	source    = "terraform-plan"
+	providers = ["aws"]
+
+	endpoint_configs = find_resources("aws_sagemaker_endpoint_configuration")
+
+	main = rule {
+		all endpoint_configs as _, config {
+			(config.change.after.data_capture_config.enable_capture else false) is true
+		}
+	}
+}
+```
