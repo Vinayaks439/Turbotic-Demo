@@ -1,0 +1,246 @@
+```rego
+package acme.ai_security
+
+import "tfplan/v2" as tfplan
+import "strings"
+import "types"
+import "json"
+import "fmt"
+
+# --- Helper Functions ---
+
+# find_resources finds all planned resources of a given type.
+find_resources = func(type) {
+	resources = {}
+	for tfplan.resource_changes as address, rc {
+		if rc.type is type and rc.change.actions not contains "delete" {
+			resources[address] = rc
+		}
+	}
+	return resources
+}
+
+# has_tag checks if a resource's configuration contains a specific tag key.
+has_tag = func(resource, key) {
+	# Check for both flat tags and `tags_all` which includes provider-level tags
+	if types.type_of(resource.change.after.tags) is "map" {
+		if resource.change.after.tags contains key {
+			return true
+		}
+	}
+	if types.type_of(resource.change.after.tags_all) is "map" {
+		if resource.change.after.tags_all contains key {
+			return true
+		}
+	}
+	return false
+}
+
+# tag_has_allowed_value checks if a tag exists and its value is in an allowed list.
+tag_has_allowed_value = func(resource, key, allowed_values) {
+	value = ""
+	if types.type_of(resource.change.after.tags) is "map" and resource.change.after.tags contains key {
+		value = resource.change.after.tags[key]
+	} else if types.type_of(resource.change.after.tags_all) is "map" and resource.change.after.tags_all contains key {
+		value = resource.change.after.tags_all[key]
+	} else {
+		return false // Tag does not exist
+	}
+
+	for allowed_values as _, allowed {
+		if strings.to_lower(value) is strings.to_lower(allowed) {
+			return true
+		}
+	}
+	return false
+}
+
+# --- Resource Collections ---
+
+storage_resources = find_resources("aws_s3_bucket") +
+	find_resources("azurerm_storage_account") +
+	find_resources("google_storage_bucket")
+
+ai_resources = find_resources("aws_sagemaker_model") +
+	find_resources("azurerm_machine_learning_workspace") +
+	find_resources("google_vertex_ai_model")
+
+# --- Policy: CTL-DPI-TAG: Data Classification Tagging ---
+policy "data_classification_tagging" {
+	# Mandate: All datasets must be classified based on sensitivity.
+	enforcement_level = "hard-mandatory"
+}
+
+deny[msg] {
+	r = storage_resources[_]
+	not has_tag(r, "data-classification")
+	msg = fmt.sprintf("FAIL: %s is a data storage resource missing the mandatory 'data-classification' tag.", r.address)
+}
+
+deny[msg] {
+	r = storage_resources[_]
+	allowed = ["Public", "Internal", "Confidential", "Restricted"]
+	has_tag(r, "data-classification")
+	not tag_has_allowed_value(r, "data-classification", allowed)
+	msg = fmt.sprintf("FAIL: %s has an invalid value for 'data-classification' tag. Must be one of: %s.", r.address, strings.join(allowed, ", "))
+}
+
+# --- Policy: SD-AI-RISK: AI Risk Classification Tagging ---
+policy "ai_risk_classification_tagging" {
+	# Mandate: All AI projects must undergo formal risk classification.
+	enforcement_level = "hard-mandatory"
+}
+
+deny[msg] {
+	r = ai_resources[_]
+	not has_tag(r, "ai-risk-level")
+	msg = fmt.sprintf("FAIL: %s is an AI/ML resource missing the mandatory 'ai-risk-level' tag.", r.address)
+}
+
+deny[msg] {
+	r = ai_resources[_]
+	allowed = ["Low", "Medium", "High", "Critical"]
+	has_tag(r, "ai-risk-level")
+	not tag_has_allowed_value(r, "ai-risk-level", allowed)
+	msg = fmt.sprintf("FAIL: %s has an invalid value for 'ai-risk-level' tag. Must be one of: %s.", r.address, strings.join(allowed, ", "))
+}
+
+# --- Policy: CTL-MOD-02: Data Encryption at Rest ---
+policy "enforce_encryption_at_rest" {
+	# Mandate: All stored data, including model files, must be encrypted.
+	enforcement_level = "hard-mandatory"
+}
+
+deny[msg] {
+	r = find_resources("aws_s3_bucket")[address]
+	sse_config = r.change.after.server_side_encryption_configuration
+	sse_config is null or sse_config[0].rule[0].apply_server_side_encryption_by_default[0].sse_algorithm not in ["AES256", "aws:kms"]
+	msg = fmt.sprintf("FAIL: %s does not have AES256 or KMS server-side encryption enabled.", address)
+}
+
+deny[msg] {
+	r = find_resources("aws_ebs_volume")[address]
+	r.change.after.encrypted is not true
+	msg = fmt.sprintf("FAIL: %s EBS volume is not encrypted.", address)
+}
+
+deny[msg] {
+	r = find_resources("azurerm_storage_account")[address]
+	r.change.after.enable_https_traffic_only is not true
+	msg = fmt.sprintf("FAIL: %s must enforce HTTPS traffic only.", address)
+}
+
+# --- Policy: DP-TRANSIT: Data Encryption in Transit ---
+policy "enforce_encryption_in_transit" {
+	# Mandate: Data transmitted must be encrypted using TLS 1.2 or higher.
+	enforcement_level = "hard-mandatory"
+}
+
+deny[msg] {
+	r = find_resources("aws_lb_listener")[address]
+	r.change.after.protocol is "HTTP"
+	msg = fmt.sprintf("FAIL: %s uses insecure HTTP protocol. Must use HTTPS.", address)
+}
+
+deny[msg] {
+	r = find_resources("aws_lb_listener")[address]
+	outdated_policies = ["ELBSecurityPolicy-2016-08", "ELBSecurityPolicy-TLS-1-1-2017-01", "ELBSecurityPolicy-FS-2018-06"]
+	r.change.after.protocol is "HTTPS"
+	r.change.after.ssl_policy is not null
+	r.change.after.ssl_policy in outdated_policies
+	msg = fmt.sprintf("FAIL: %s uses an outdated SSL policy. Must be TLS 1.2 or higher (e.g., ELBSecurityPolicy-TLS-1-2-2017-01 or newer).", address)
+}
+
+# --- Policy: NS-FIREWALL: Restrict Public Ingress on Sensitive Ports ---
+policy "restrict_public_network_access" {
+	# Mandate: Network Security Groups must be configured to allow only approved ports.
+	enforcement_level = "hard-mandatory"
+}
+
+deny[msg] {
+	sg = find_resources("aws_security_group")[address]
+	rule = sg.change.after.ingress[_]
+	sensitive_ports = [22, 3389]
+	unrestricted_cidrs = ["0.0.0.0/0", "::/0"]
+	rule.cidr_blocks[_] in unrestricted_cidrs or rule.ipv6_cidr_blocks[_] in unrestricted_cidrs
+	rule.from_port in sensitive_ports or rule.to_port in sensitive_ports
+	msg = fmt.sprintf("FAIL: %s allows unrestricted public access on a sensitive port (SSH/22 or RDP/3389).", address)
+}
+
+# --- Policy: CTL-INF-03: API Rate Limiting and Cost Control ---
+policy "enforce_api_rate_limiting" {
+	# Mandate: All AI-powered APIs must have strict rate limits.
+	enforcement_level = "hard-mandatory"
+}
+
+deny[msg] {
+	stage = find_resources("aws_apigatewayv2_stage")[address]
+	settings = stage.change.after.default_route_settings[0]
+	not (settings.throttling_burst_limit > 0 and settings.throttling_rate_limit > 0)
+	msg = fmt.sprintf("FAIL: %s API Gateway stage does not have default route throttling configured.", address)
+}
+
+# --- Policy: IAM-LOGGING: Centralized Logging via CloudTrail ---
+policy "centralized_logging_enabled" {
+	# Mandate: All access events must be logged to a central SIEM.
+	enforcement_level = "soft-mandatory"
+}
+
+enabled_trails = {t |
+	t = find_resources("aws_cloudtrail")[_]
+	t.change.after.is_multi_region_trail is true
+	t.change.after.enable_logging is true
+}
+
+deny[msg] {
+	count(enabled_trails) is 0
+	msg = "WARN: No multi-region AWS CloudTrail is enabled to capture all access events."
+}
+
+# --- Policy: CTL-AGN-01: IAM Least Privilege ---
+policy "iam_least_privilege" {
+	# Mandate: AI agents must operate under the principle of least privilege. Disallow wildcards.
+	enforcement_level = "soft-mandatory"
+}
+
+deny[msg] {
+	p = find_resources("aws_iam_policy")[address]
+	p.change.after.policy is not null
+	policy_doc = json.unmarshal(p.change.after.policy)
+	statement = policy_doc.Statement[_]
+	statement.Effect is "Allow"
+	actions = statement.Action if types.type_of(statement.Action) is "list" else [statement.Action]
+	action = actions[_]
+	strings.has_suffix(action, "*") or action == "*"
+	msg = fmt.sprintf("WARN: %s contains a potentially overly permissive wildcard action: %s", address, action)
+}
+
+# --- Policy: CTL-MON-02: Enable Threat Detection Services ---
+policy "enable_threat_detection" {
+	# Mandate: Implement automated monitoring to detect suspicious patterns of activity.
+	enforcement_level = "soft-mandatory"
+}
+
+enabled_detectors = {d |
+	d = find_resources("aws_guardduty_detector")[_]
+	d.change.after.enable is true
+}
+
+deny[msg] {
+	count(enabled_detectors) is 0
+	msg = "WARN: AWS GuardDuty is not enabled for automated threat detection."
+}
+
+# --- Policy: CTL-MOD-03: Model Watermarking Consideration ---
+policy "model_watermarking_consideration" {
+	# Mandate: For Critical risk models, evaluate the feasibility of watermarking.
+	enforcement_level = "advisory"
+}
+
+deny[msg] {
+	r = find_resources("aws_sagemaker_model")[address]
+	tag_has_allowed_value(r, "ai-risk-level", ["Critical"])
+	not has_tag(r, "watermarking-evaluated")
+	msg = fmt.sprintf("INFO: %s is a 'Critical' risk model but is missing the 'watermarking-evaluated' tag to confirm review.", address)
+}
+```
